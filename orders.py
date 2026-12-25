@@ -1,159 +1,62 @@
-
-from flask import Flask, jsonify, request
-import logging
+import requests
 import os
-from orders import send_order_to_novaengel
+import re
 
-app = Flask(__name__)
+BASE_URL = "https://drop.novaengel.com/api"
+USER = os.environ["NOVA_USER"]
+PASS = os.environ["NOVA_PASS"]
 
-# Configuration des logs
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s"
-)
+def login():
+    r = requests.post(f"{BASE_URL}/login", json={
+        "user": USER,
+        "password": PASS
+    })
+    r.raise_for_status()
+    return r.json()["Token"]
 
+def get_stock(token):
+    r = requests.get(f"{BASE_URL}/stock/update/{token}")
+    r.raise_for_status()
+    return {str(p["Id"]): p["Stock"] for p in r.json()}
 
-# ==========================================
-# PAGE PRINCIPALE
-# ==========================================
+def numeric_order_number(name):
+    return re.sub(r"\D", "", name)[-15:]
 
-@app.route("/", methods=["GET"])
-def home():
-    return """
-    <html>
-    <head>
-        <meta charset="UTF-8">
-        <title>Nova Engel Connector</title>
-    </head>
-    <body>
-        <h2>Nova Engel Connector READY</h2>
-        <p>Le serveur fonctionne correctement.</p>
-    </body>
-    </html>
-    """
+def send_order_to_novaengel(order):
+    token = login()
+    stock = get_stock(token)
 
+    lines = []
+    for item in order["line_items"]:
+        sku = item.get("sku", "").replace("'", "").strip()
+        if sku not in stock or stock[sku] <= 0:
+            continue
 
-# ==========================================
-# PAGE APPLICATION SHOPIFY
-# ==========================================
+        lines.append({
+            "productId": int(sku),
+            "units": int(item["quantity"])
+        })
 
-@app.route("/admin-button", methods=["GET", "HEAD"])
-def admin_button():
+    if not lines:
+        return {"status": "no valid items"}
 
-    logging.info("Ouverture de Sync Nova Engel depuis Shopify")
+    shipping = order["shipping_address"]
 
-    return """
-    <!DOCTYPE html>
-    <html lang="fr">
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Sync Nova Engel</title>
+    payload = [{
+        "orderNumber": numeric_order_number(order["name"]),
+        "lines": lines,
+        "name": shipping["first_name"],
+        "secondName": shipping["last_name"],
+        "street": shipping["address1"],
+        "city": shipping["city"],
+        "postalCode": shipping["zip"],
+        "country": shipping["country_code"]
+    }]
 
-        <style>
-            body {
-                font-family: Arial, sans-serif;
-                background: #f6f6f7;
-                margin: 0;
-                padding: 30px;
-                color: #202223;
-            }
-
-            .container {
-                max-width: 700px;
-                margin: 40px auto;
-                background: white;
-                padding: 30px;
-                border-radius: 10px;
-                box-shadow: 0 2px 8px rgba(0,0,0,0.08);
-            }
-
-            h2 {
-                margin-top: 0;
-            }
-
-            .status {
-                background: #e3f1e8;
-                color: #176b36;
-                padding: 15px;
-                border-radius: 6px;
-                margin-top: 20px;
-            }
-        </style>
-    </head>
-
-    <body>
-
-        <div class="container">
-
-            <h2>Sync Nova Engel</h2>
-
-            <p>Bienvenue dans votre application de synchronisation Nova Engel.</p>
-
-            <div class="status">
-                <strong>Connexion au serveur réussie.</strong>
-                <p>Nova Engel Connector fonctionne correctement.</p>
-            </div>
-
-        </div>
-
-    </body>
-    </html>
-    """
-
-
-# ==========================================
-# RÉCEPTION DES COMMANDES SHOPIFY
-# ==========================================
-
-@app.route("/shopify/order-created", methods=["POST"])
-def shopify_order_created():
-
-    order = request.get_json(silent=True)
-
-    if not order:
-        logging.error("Invalid Shopify payload")
-
-        return jsonify({
-            "status": "error",
-            "message": "Invalid Shopify payload"
-        }), 400
-
-    logging.info(
-        "Commande Shopify reçue : %s",
-        order.get("name", "Sans référence")
+    r = requests.post(
+        f"{BASE_URL}/orders/sendv2/{token}",
+        json=payload
     )
 
-    try:
-
-        result = send_order_to_novaengel(order)
-
-        logging.info("Résultat Nova Engel : %s", result)
-
-        return jsonify({
-            "status": "ok",
-            "result": result
-        }), 200
-
-    except Exception:
-
-        logging.exception("Erreur lors de l'envoi vers Nova Engel")
-
-        return jsonify({
-            "status": "error",
-            "message": "Erreur lors du traitement de la commande."
-        }), 500
-
-
-# ==========================================
-# DÉMARRAGE DU SERVEUR
-# ==========================================
-
-if __name__ == "__main__":
-
-    port = int(os.environ.get("PORT", 8080))
-
-    app.run(
-        host="0.0.0.0",
-        port=port
-    )
+    r.raise_for_status()
+    return r.json()
