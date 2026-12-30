@@ -22,36 +22,43 @@ logger = logging.getLogger(__name__)
 
 def normalize_sku(value):
     """
-    Supprime les espaces et les apostrophes
-    placées au début ou à la fin d'une référence.
+    Normalise une référence Shopify ou Nova Engel.
+    Supprime les espaces et les apostrophes aux extrémités.
     """
     return str(value or "").strip().strip("'").strip()
 
 
 # ==========================================
-# CORRESPONDANCE SKU SHOPIFY / NOVA ENGEL
+# MAPPING SHOPIFY / NOVA ENGEL
 # ==========================================
 
 def get_sku_mapping():
     """
-    NOVA_SKU_MAP doit être une variable Render
-    contenant un JSON de correspondance.
+    Variable Render NOVA_SKU_MAP :
 
     Exemple :
     {
-        "LENS-PROTECT-2YR": "12345",
-        "CASE-LEATHER-PREM": "67890"
+        "LENS-PROTECT-2YR": "REFERENCE_NOVA",
+        "CASE-LEATHER-PREM": "REFERENCE_NOVA"
     }
+
+    La valeur correspond à la Reference Nova Engel.
+    Le code retrouvera ensuite le véritable Id.
     """
+
     raw_mapping = os.environ.get("NOVA_SKU_MAP", "{}")
 
     try:
         mapping = json.loads(raw_mapping)
     except json.JSONDecodeError:
-        raise ValueError("La variable NOVA_SKU_MAP contient un JSON invalide.")
+        raise ValueError(
+            "La variable NOVA_SKU_MAP contient un JSON invalide."
+        )
 
     if not isinstance(mapping, dict):
-        raise ValueError("NOVA_SKU_MAP doit être un objet JSON.")
+        raise ValueError(
+            "NOVA_SKU_MAP doit être un objet JSON."
+        )
 
     return {
         normalize_sku(key): normalize_sku(value)
@@ -82,10 +89,13 @@ def login():
     response.raise_for_status()
 
     data = response.json()
+
     token = data.get("Token") or data.get("token")
 
     if not token:
-        raise ValueError("Token Nova Engel absent de la réponse.")
+        raise ValueError(
+            "Token Nova Engel absent de la réponse."
+        )
 
     logger.info("Connexion à Nova Engel réussie.")
 
@@ -108,34 +118,98 @@ def get_stock(token):
     products = response.json()
 
     if not isinstance(products, list):
-        raise ValueError("Format de stock Nova Engel inattendu.")
+        raise ValueError(
+            "Format de stock Nova Engel inattendu."
+        )
 
-    stock = {}
+    products_by_id = {}
+    products_by_reference = {}
 
     for product in products:
 
-        product_id = normalize_sku(product.get("Id"))
-
-        if not product_id:
+        if not isinstance(product, dict):
             continue
 
+        product_id = normalize_sku(product.get("Id"))
+        reference = normalize_sku(product.get("Reference"))
+
         try:
-            quantity = int(float(product.get("Stock", 0)))
+            stock_quantity = int(
+                float(product.get("Stock", 0))
+            )
         except (ValueError, TypeError):
             logger.warning(
-                "Stock invalide pour le produit %s",
+                "Stock invalide pour le produit ID=%s",
                 product_id
             )
             continue
 
-        stock[product_id] = quantity
+        if not product_id:
+            continue
+
+        product_data = {
+            "id": product_id,
+            "reference": reference,
+            "stock": stock_quantity
+        }
+
+        products_by_id[product_id] = product_data
+
+        if reference:
+            products_by_reference[reference] = product_data
 
     logger.info(
-        "Stock Nova Engel récupéré : %s références",
-        len(stock)
+        "Stock Nova Engel récupéré : %s produits.",
+        len(products_by_id)
     )
 
-    return stock
+    logger.info(
+        "Produits avec Reference disponible dans l'API : %s.",
+        len(products_by_reference)
+    )
+
+    if products:
+        logger.info(
+            "Champs disponibles dans un produit API : %s",
+            list(products[0].keys())
+        )
+
+    return {
+        "by_id": products_by_id,
+        "by_reference": products_by_reference
+    }
+
+
+# ==========================================
+# RECHERCHE D'UN PRODUIT NOVA ENGEL
+# ==========================================
+
+def find_nova_product(shopify_sku, stock, sku_mapping):
+
+    # Référence éventuellement définie manuellement
+    search_value = sku_mapping.get(
+        shopify_sku,
+        shopify_sku
+    )
+
+    search_value = normalize_sku(search_value)
+
+    if not search_value:
+        return None
+
+    # 1. Recherche par Reference Nova Engel
+    product = stock["by_reference"].get(search_value)
+
+    if product:
+        return product
+
+    # 2. Recherche directe par Id Nova Engel
+    product = stock["by_id"].get(search_value)
+
+    if product:
+        return product
+
+    return None
 
 
 # ==========================================
@@ -161,16 +235,21 @@ def numeric_order_number(name):
 def send_order_to_novaengel(order):
 
     if not isinstance(order, dict):
-        raise ValueError("Données de commande invalides.")
+        raise ValueError(
+            "Données de commande invalides."
+        )
 
     order_name = order.get("name") or "Commande inconnue"
 
-    logger.info("Préparation de la commande %s", order_name)
+    logger.info(
+        "Préparation de la commande %s",
+        order_name
+    )
 
-    # Connexion API
+    # Connexion
     token = login()
 
-    # Récupération stock
+    # Récupération du stock
     stock = get_stock(token)
 
     # Correspondance des SKU
@@ -179,15 +258,22 @@ def send_order_to_novaengel(order):
     line_items = order.get("line_items", [])
 
     if not line_items:
-        raise ValueError("La commande ne contient aucun produit.")
+        raise ValueError(
+            "La commande ne contient aucun produit."
+        )
 
-    lines = []
+    products_to_send = {}
     rejected_items = []
 
-    # Vérification des produits
+    # ======================================
+    # RECHERCHE ET VALIDATION DES PRODUITS
+    # ======================================
+
     for item in line_items:
 
-        shopify_sku = normalize_sku(item.get("sku"))
+        shopify_sku = normalize_sku(
+            item.get("sku")
+        )
 
         try:
             quantity = int(item.get("quantity", 0))
@@ -195,7 +281,9 @@ def send_order_to_novaengel(order):
             quantity = 0
 
         if not shopify_sku:
-            rejected_items.append("SKU absent")
+            rejected_items.append(
+                "SKU absent"
+            )
             continue
 
         if quantity <= 0:
@@ -204,29 +292,69 @@ def send_order_to_novaengel(order):
             )
             continue
 
-        # Recherche d'un identifiant Nova Engel
-        nova_id = sku_mapping.get(shopify_sku, shopify_sku)
+        product = find_nova_product(
+            shopify_sku,
+            stock,
+            sku_mapping
+        )
 
-        if not nova_id.isdigit():
+        if not product:
+
             rejected_items.append(
-                f"{shopify_sku} : identifiant Nova Engel "
-                "non configuré ou non numérique"
+                f"{shopify_sku} : produit introuvable "
+                "dans le stock Nova Engel. Vérifier Reference et Id."
             )
+
             continue
 
-        if nova_id not in stock:
-            rejected_items.append(
-                f"{shopify_sku} : ID {nova_id} absent du stock Nova Engel"
-            )
-            continue
+        nova_id = product["id"]
+        available = product["stock"]
 
-        available = stock[nova_id]
+        # Regroupement des lignes ayant le même produit
+        if nova_id not in products_to_send:
+
+            products_to_send[nova_id] = {
+                "quantity": 0,
+                "available": available,
+                "references": []
+            }
+
+        products_to_send[nova_id]["quantity"] += quantity
+
+        products_to_send[nova_id]["references"].append(
+            shopify_sku
+        )
+
+        logger.info(
+            "Produit identifié : Shopify SKU=%s, "
+            "Nova Reference=%s, Nova ID=%s",
+            shopify_sku,
+            product["reference"],
+            nova_id
+        )
+
+    # ======================================
+    # VERIFICATION DU STOCK TOTAL
+    # ======================================
+
+    lines = []
+
+    for nova_id, product_data in products_to_send.items():
+
+        quantity = product_data["quantity"]
+        available = product_data["available"]
 
         if available < quantity:
+
+            references = ", ".join(
+                product_data["references"]
+            )
+
             rejected_items.append(
-                f"{shopify_sku} : stock insuffisant "
+                f"{references} : stock insuffisant "
                 f"(disponible={available}, demandé={quantity})"
             )
+
             continue
 
         lines.append({
@@ -234,17 +362,13 @@ def send_order_to_novaengel(order):
             "units": quantity
         })
 
-        logger.info(
-            "Produit accepté : Shopify SKU=%s, Nova ID=%s, quantité=%s",
-            shopify_sku,
-            nova_id,
-            quantity
-        )
-
-    # Ne jamais envoyer une commande partielle
+    # Aucune commande partielle
     if rejected_items:
 
-        message = "Produits non envoyés : " + " | ".join(rejected_items)
+        message = (
+            "Produits non envoyés : "
+            + " | ".join(rejected_items)
+        )
 
         logger.error(
             "Commande %s rejetée : %s",
@@ -255,19 +379,23 @@ def send_order_to_novaengel(order):
         raise ValueError(message)
 
     if not lines:
-        raise ValueError("Aucun produit valide à envoyer.")
+        raise ValueError(
+            "Aucun produit valide à envoyer."
+        )
 
     # ======================================
     # ADRESSE DE LIVRAISON
     # ======================================
 
-    shipping = order.get("shipping_address")
+    shipping = (
+        order.get("shipping_address")
+        or order.get("billing_address")
+    )
 
     if not shipping:
-        shipping = order.get("billing_address")
-
-    if not shipping:
-        raise ValueError("Adresse de livraison et adresse de facturation absentes.")
+        raise ValueError(
+            "Adresse de livraison et de facturation absentes."
+        )
 
     first_name = shipping.get("first_name") or ""
     last_name = shipping.get("last_name") or ""
@@ -278,11 +406,11 @@ def send_order_to_novaengel(order):
 
     if not address or not city:
         raise ValueError(
-            "Adresse de livraison incomplète : rue ou ville absente."
+            "Adresse incomplète : rue ou ville absente."
         )
 
     # ======================================
-    # PAYLOAD NOVA ENGEL
+    # PREPARATION DU PAYLOAD
     # ======================================
 
     payload = [{
@@ -297,13 +425,13 @@ def send_order_to_novaengel(order):
     }]
 
     logger.info(
-        "Envoi de la commande %s vers Nova Engel : %s produits",
+        "Transmission de la commande %s : %s produits.",
         order_name,
         len(lines)
     )
 
     # ======================================
-    # ENVOI API
+    # ENVOI VERS NOVA ENGEL
     # ======================================
 
     response = requests.post(
