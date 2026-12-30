@@ -39,9 +39,9 @@ def get_stock(token):
     r.raise_for_status()
 
     return {
-        str(p["Id"]): int(p["Stock"])
-        for p in r.json()
-    }
+    str(p["Id"]).strip().lstrip("'").strip(): int(p["Stock"])
+    for p in r.json()
+}
 
 
 def numeric_order_number(name):
@@ -68,7 +68,7 @@ def send_order_to_novaengel(order):
 
     for item in line_items:
 
-        sku = str(item.get("sku") or "").strip()
+        sku = str(item.get("sku") or "").strip().lstrip("'").strip()
         quantity = int(item.get("quantity", 0))
 
         if not sku or not sku.isdigit() or quantity <= 0:
